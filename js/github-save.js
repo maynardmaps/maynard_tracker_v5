@@ -33,6 +33,8 @@
 
   const ipcTest = (op, passphrase) => post("/ipc/test", passphrase, op);
   const ipcCommand = (op, passphrase) => post("/ipc/command", passphrase, op);
+  const etaFailures = (passphrase, cursor) =>
+    post("/eta/failures/read", passphrase, cursor ? { cursor } : {});
 
-  global.MaynardGithubSave = { commitSettingsJson, verifyPassphrase, manageRoutes, ipcTest, ipcCommand };
+  global.MaynardGithubSave = { commitSettingsJson, verifyPassphrase, manageRoutes, ipcTest, ipcCommand, etaFailures };
 })(window);

@@ -13,6 +13,7 @@
 //   GET  /ipc/locations?imeis=a,b -> latest stored position per device.
 //   POST /settings[/verify]       -> passphrase-protected settings.json commit.
 import { parseRouteCard, routeCardToKml } from "./gmail-route-card.js";
+import "../js/message-types.js";
 
 const GARMIN_FEED = "https://share.garmin.com/Feed/Share/9ZU7V";
 const MET_BASE = "https://data.hub.api.metoffice.gov.uk/map-images/1.0.0/orders";
@@ -46,6 +47,9 @@ const POSITION_SHARE_PREFIX = "position-share:";
 const POSITION_SHARE_DEFAULT_PERSISTENCE_MINUTES = 20;
 const POSITION_SHARE_DEFAULT_UPDATE_MINUTES = 5;
 const POSITION_SHARE_DEFAULT_AUTO_STOP_HOURS = 8;
+const ETA_LOG_PREFIX = "eta-failure:";
+const ETA_LOG_TTL_SECONDS = 30 * 24 * 60 * 60;
+const ETA_LOG_REASONS = new Set(["terrain-load", "elevation", "route", "stale", "off-route", "ambiguous", "implausible", "stationary", "exception"]);
 
 // Lists routes/<folder>/<file>.(gpx|kml) from the repo so new uploads appear
 // without editing routes/manifest.json.
@@ -135,7 +139,7 @@ function kmlProperties(block) {
 }
 
 function kmlTime(value) {
-  const match = /^(\d{1,2})\/(\d{1,2})\/(\d{4})\s+(\d{1,2}):(\d{2}):(\d{2})\s*([AP]M)?$/i.exec(String(value || "").trim());
+  const match = /^(\d{1,2})\/(\d{1,2})\/(\d{4})\s*,?\s*(\d{1,2}):(\d{2}):(\d{2})\s*([AP]M)?$/i.exec(String(value || "").trim());
   if (match) {
     let hours = Number(match[4]) % 12;
     if (/^P/i.test(match[7] || "")) hours += 12;
@@ -185,7 +189,8 @@ function kmlHistoryRecords(kml, cfg, fetchedAt) {
       const messageId = messageTime === null
         ? `message|${name}|${coordinate[0]}|${coordinate[1]}|${text}`
         : `message|${messageTime}|${text}`;
-      records.push({ imei, entry: entry(properties["Message Type"] || "message", eventTime, messageId) });
+      records.push({ imei, entry: entry(properties["Message Type"] || "message", eventTime, messageId),
+        messageTime, messageType: globalThis.MaynardMessageTypes.classify(properties["Message Type"], text) });
     }
   }
   return records;
@@ -197,11 +202,21 @@ async function recordKmlHistory(kml, env, cfg, fetchedAt) {
   if (!records.length) return;
   const state = (await env.RATE_LIMIT.get(IPC_STATE_KEY, "json")) || {};
   let changed = false;
-  records.forEach(({ imei, entry }) => {
+  records.forEach(({ imei, entry, messageTime, messageType }) => {
     const rec = state[imei] || {};
+    if (!state[imei] && Object.keys(state).length >= IPC_MAX_DEVICES) return;
+    const ipcMessage = Number.isFinite(messageTime) && (rec.history || []).find((message) =>
+      Math.abs(message.time - messageTime) < 1000);
+    if (ipcMessage) messageType = ipcMessage.type;
+    if (messageTime !== null && Number.isFinite(messageTime) && messageTime <= fetchedAt &&
+        globalThis.MaynardMessageTypes.needsAttention(messageType) &&
+        messageTime > (rec.lastAttentionTime || 0)) {
+      rec.lastAttentionTime = messageTime;
+      state[imei] = rec;
+      changed = true;
+    }
     const ids = rec.kmlHistoryIds || [];
     if (ids.includes(entry.id)) return;
-    if (!state[imei] && Object.keys(state).length >= IPC_MAX_DEVICES) return;
     rec.kmlHistoryIds = ids.concat(entry.id).slice(-200);
     rec.locationHistory = (rec.locationHistory || []).concat([entry])
       .sort((a, b) => b.time - a.time).slice(0, IPC_LOCATION_HISTORY_MAX);
@@ -377,8 +392,12 @@ async function ipcApply(events, env, cfg, testMode) {
         else delete rec.simulationTimestamp;
       }
       if (st.lowBattery === 0 || st.lowBattery === 1) rec.lowBattery = st.lowBattery === 1;
-      if (IPC_EMERGENCY_ON.has(code)) rec.inEmergency = true;
-      else if (code === 7) rec.inEmergency = false;
+      if ((IPC_EMERGENCY_ON.has(code) || code === 7) && Number.isFinite(ts) && ts >= (rec.emergencyTime || 0)) {
+        rec.inEmergency = IPC_EMERGENCY_ON.has(code);
+        rec.emergencyTime = ts;
+      } else if (IPC_EMERGENCY_ON.has(code) && !Number.isFinite(ts)) {
+        rec.inEmergency = true;
+      }
       const msg = ipcMessage(code, ev.freeText);
       const msgPos = hasFix
         ? { latitude: p.latitude, longitude: p.longitude, altitude: Number.isFinite(p.altitude) ? p.altitude : null, speed: Number.isFinite(p.speed) ? p.speed : null, course: Number.isFinite(p.course) ? p.course : null }
@@ -397,6 +416,8 @@ async function ipcApply(events, env, cfg, testMode) {
       }
       if (msg) {
         const at = Number.isFinite(ts) ? ts : Date.now();
+        if (Number.isFinite(ts) && at <= Date.now() && globalThis.MaynardMessageTypes.needsAttention(msg.type) &&
+            at > (rec.lastAttentionTime || 0)) rec.lastAttentionTime = at;
         rec.history = (rec.history || []).filter((h) => !(h.time === at && h.type === msg.type && h.text === msg.text));
         rec.history.push({ type: msg.type, text: msg.text, time: at, pos: msgPos });
         rec.history.sort((a, b) => b.time - a.time);
@@ -629,10 +650,13 @@ async function ipcLocations(url, env) {
       coordinate: r.timestamp ? { latitude: r.latitude, longitude: r.longitude } : null,
       altitude: r.altitude, speed: r.speed, course: r.course, gpsFixStatus: r.gpsFix,
       lowBattery: r.lowBattery === true, inEmergency: r.inEmergency === true,
+      emergencyKnown: typeof r.inEmergency === "boolean",
       text: hasMessage ? (r.text || "") : null,
       textTime: r.textTime || null,
       messagePosition: hasMessage ? (r.msgPos || null) : null,
       messageType: hasMessage ? (r.msgType || "text") : null,
+      lastAttentionTime: r.lastAttentionTime || 0,
+      emergencyTime: r.emergencyTime || 0,
       clearedAt: r.clearedAt || 0,
       history: (r.history || []).filter((h) => h.time > (r.clearedAt || 0)),
       tracking: r.tracking || null
@@ -1506,6 +1530,59 @@ async function getPositions(env) {
   }
 }
 
+// Each failure has its own key so concurrent reports do not overwrite a shared array.
+async function recordEtaFailure(request, env) {
+  if (!env.RATE_LIMIT) return json({ error: "KV store not configured" }, 500);
+  const raw = await request.text();
+  if (raw.length > 2048) return json({ error: "Too large" }, 413);
+  let entry;
+  try { entry = JSON.parse(raw); } catch (error) { return json({ error: "Bad JSON" }, 400); }
+  const now = Date.now();
+  if (!entry || typeof entry !== "object" || Array.isArray(entry) ||
+      !Object.keys(entry).every((key) => ["id", "time", "team", "routeId", "reason", "detail", "latitude", "longitude"].includes(key)) ||
+      typeof entry.id !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(entry.id) ||
+      !Number.isInteger(entry.time) || entry.time > now + 300000 || entry.time <= now - ETA_LOG_TTL_SECONDS * 1000 + 60000 ||
+      !ETA_LOG_REASONS.has(entry.reason) ||
+      (entry.team !== undefined && !isStr(entry.team, 100)) ||
+      (entry.routeId !== undefined && !isStr(entry.routeId, 500)) ||
+      (entry.detail !== undefined && !isStr(entry.detail, 300)) ||
+      ((entry.latitude !== undefined || entry.longitude !== undefined) &&
+       (!inRange(entry.latitude, -90, 90) || !inRange(entry.longitude, -180, 180)))) {
+    return json({ error: "Invalid ETA failure" }, 400);
+  }
+  const key = `${ETA_LOG_PREFIX}${String(9999999999999 - entry.time).padStart(13, "0")}:${entry.id}`;
+  if (await env.RATE_LIMIT.get(key)) return json({ ok: true }, 200);
+  const ipHash = Array.from(await digest(request.headers.get("CF-Connecting-IP") || "unknown"))
+    .map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  const ratePrefix = `eta-rate:${ipHash}:${Math.floor(now / 60000)}:`;
+  const recent = await env.RATE_LIMIT.list({ prefix: ratePrefix, limit: 60 });
+  if (recent.keys.length >= 60) return json({ error: "Too many ETA failure reports" }, 429);
+  await env.RATE_LIMIT.put(ratePrefix + entry.id, "1", { expirationTtl: 120 });
+  const ttl = Math.min(ETA_LOG_TTL_SECONDS, Math.floor((entry.time + ETA_LOG_TTL_SECONDS * 1000 - now) / 1000));
+  await env.RATE_LIMIT.put(key, JSON.stringify(entry), { expirationTtl: ttl });
+  return json({ ok: true }, 200);
+}
+
+async function readEtaFailures(request, env) {
+  if (!env.RATE_LIMIT) return json({ error: "KV store not configured" }, 500);
+  const raw = await request.text();
+  if (raw.length > 2048) return json({ error: "Too large" }, 413);
+  let body;
+  try { body = JSON.parse(raw); } catch (error) { return json({ error: "Bad JSON" }, 400); }
+  if (!body || typeof body !== "object" || Array.isArray(body) ||
+      !Object.keys(body).every((key) => key === "cursor") ||
+      (body.cursor !== undefined && (!isStr(body.cursor, 1024) || !body.cursor))) {
+    return json({ error: "Invalid ETA log cursor" }, 400);
+  }
+  const options = { prefix: ETA_LOG_PREFIX, limit: 100 };
+  if (body.cursor) options.cursor = body.cursor;
+  const list = await env.RATE_LIMIT.list(options);
+  const entries = await Promise.all(list.keys.map((key) => env.RATE_LIMIT.get(key.name, "json")));
+  const cutoff = Date.now() - ETA_LOG_TTL_SECONDS * 1000;
+  return json({ entries: entries.filter((entry) => entry && entry.time > cutoff),
+    cursor: list.list_complete ? null : list.cursor }, 200);
+}
+
 export default {
   async scheduled(controller, env, ctx) {
     ctx.waitUntil((async () => {
@@ -1523,6 +1600,23 @@ export default {
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
 
     const { pathname } = new URL(request.url);
+    if (request.method === "POST" && pathname === "/eta/failures") {
+      try {
+        return await recordEtaFailure(request, env);
+      } catch (error) {
+        console.error("Could not store ETA failure", error);
+        return json({ error: "Could not store ETA failure" }, 500);
+      }
+    }
+    if (request.method === "POST" && pathname === "/eta/failures/read") {
+      try {
+        if (!(await passphraseOk(request, env))) return json({ error: "Unauthorized" }, 401);
+        return await readEtaFailures(request, env);
+      } catch (error) {
+        console.error("Could not read ETA failures", error);
+        return json({ error: "Could not read ETA failures" }, 500);
+      }
+    }
     if (request.method === "POST" && pathname === "/ipc/outbound") {
       const logRequest = request.clone();
       let res;

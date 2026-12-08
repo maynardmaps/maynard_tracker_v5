@@ -68,7 +68,7 @@ assert.ok(info.remainingKm > 0);
 
 info = eta.getInfo("Team A", 50, -2.999, now - 1000);
 assert.equal(info.status, "available");
-assert.equal(info.speedSource, "measured");
+assert.equal(info.speedSource, "blended");
 assert.ok(info.speedKmh > 0 && info.speedKmh <= 160);
 assert.equal(info.legIndex, 0);
 assert.match(eta.popupHtml(info), /Distance remaining:/);
@@ -155,7 +155,58 @@ assert.equal(info.status, "available");
 assert.ok(info.ageMinutes < 1);
 info = eta.getInfo("Team A", 50, -2.999, now - 50 * 60000, undefined, now + 1000);
 assert.equal(info.status, "available");
+assert.equal(info.speedSource, "blended");
+
+const walkingRoute = {
+  id: "Test/walk.gpx#0", label: "Test walk", coordinates: [[-3, 50], [-2.5, 50]]
+};
+const walkingConfig = {
+  ...config,
+  eta: { ...config.eta, lunchDurationMinutes: 0 },
+  devices: [{ ...config.devices[0], etaRouteId: walkingRoute.id }]
+};
+eta.init([walkingRoute], null, walkingConfig);
+const step = 0.009;
+const start = now - 130 * 60000;
+info = eta.getInfo("Team A", 50, -3, start, undefined, now);
+assert.equal(info.speedKmh, 5, "a new history starts at the configured pace");
+info = eta.getInfo("Team A", 50, -3 + step, start + 10 * 60000, undefined, now);
+const walkingSpeed = info.route.total / 1000 * step / 0.5 * 6;
+assert.ok(Math.abs(info.speedKmh - (5 * 110 / 120 + walkingSpeed * 10 / 120)) < 0.001,
+  "ten minutes of observations replace only ten minutes of assumed pace");
+for (let i = 2; i <= 12; i++) {
+  info = eta.getInfo("Team A", 50, -3 + i * step, start + i * 10 * 60000, undefined, now);
+}
 assert.equal(info.speedSource, "measured");
+assert.ok(Math.abs(info.speedKmh - walkingSpeed) < 0.001, "two hours of reports replace the assumed pace");
+const beforeBreak = info;
+info = eta.getInfo("Team A", 50, -3 + 12 * step, start + 130 * 60000, undefined, now);
+assert.ok(Math.abs(info.speedKmh - walkingSpeed * 11 / 12) < 0.001,
+  "a ten-minute stop changes the two-hour average by one twelfth");
+assert.ok(info.remainingKm / info.speedKmh < beforeBreak.remainingKm / beforeBreak.speedKmh * 1.10,
+  "a short break increases remaining travel time by less than ten percent");
+info = eta.getInfo("Team A", 50, -3 + 12 * step, start + 135 * 60000, undefined, now);
+assert.ok(Math.abs(info.speedKmh - walkingSpeed * 105 / 120) < 0.001,
+  "the first interval is proportionally clipped at the two-hour boundary");
+info = eta.getInfo("Team A", 50, -3 + 13 * step, start + 145 * 60000, undefined, now);
+assert.ok(Math.abs(info.speedKmh - walkingSpeed * 105 / 120) < 0.001,
+  "walking resumes without a discontinuous change in the rolling average");
+
+eta.init([walkingRoute], null, walkingConfig);
+for (let i = 0; i <= 12; i++) {
+  info = eta.getInfo("Team A", 50, -3, start + i * 10 * 60000, undefined, now);
+}
+assert.equal(info.reason, "stationary", "two hours without movement cannot produce a travel ETA");
+assert.match(eta.popupHtml(info), /no movement in the last two hours/);
+info = eta.getInfo("Team A", 50, -3 + step, start + 130 * 60000, undefined, now);
+assert.equal(info.status, "available", "ETA recovers when movement resumes");
+
+eta.init([walkingRoute], null, walkingConfig);
+for (let i = 0; i <= 12; i++) {
+  info = eta.getInfo("Team A", 50, -2.5, start + i * 10 * 60000, undefined, now);
+}
+assert.equal(info.status, "available", "a stationary tracker at the destination has arrived");
+assert.equal(info.duration, "0m");
 
 eta.init([route], null, { ...config, eta: { ...config.eta, enabled: false } });
 assert.equal(eta.getInfo("Team A", 50, -2.999, now).status, "disabled");
@@ -169,7 +220,8 @@ info = eta.getInfo("Team A", 50, -3, now - 20 * 60000);
 assert.ok(Math.abs(info.remainingAscentM - 100) < 0.01);
 info = eta.getInfo("Team A", 50, -2.99, now);
 const expectedSpeed = info.route.cumulative[1] / 1000 / (10 / 60);
-assert.ok(Math.abs(info.speedKmh - expectedSpeed) < 0.001, "measured speed subtracts one minute per 10 m of climb");
+assert.ok(Math.abs(info.speedKmh - (expectedSpeed * 20 / 120 + 5 * 100 / 120)) < 0.001,
+  "climb-adjusted speed is blended with the fallback over the two-hour window");
 assert.ok(info.remainingAscentM < 0.01, "descent does not add climb time");
 
 eta.init([route], null, terrainConfig);
@@ -193,7 +245,8 @@ eta.init([route], null, terrainConfig);
 eta.getInfo("Team A", 50, -2.98, now - 20 * 60000);
 info = eta.getInfo("Team A", 50, -2.99, now);
 const expectedBackwardSpeed = (info.route.total - info.route.cumulative[1]) / 1000 / (15 / 60);
-assert.ok(Math.abs(info.speedKmh - expectedBackwardSpeed) < 0.001, "backward movement counts reverse ascent");
+assert.ok(Math.abs(info.speedKmh - (expectedBackwardSpeed * 20 / 120 + 5 * 100 / 120)) < 0.001,
+  "backward movement counts reverse ascent in the blended speed");
 
 eta.init([route], null, terrainConfig);
 eta.getInfo("Team A", 50, -3, now - 5 * 60000);
@@ -217,6 +270,8 @@ window.MaynardEtaTerrain.sample = (lng) => lng > -2.99 ? null : 0;
 eta.init([route], null, terrainConfig);
 info = eta.getInfo("Team A", 50, -3, now);
 assert.equal(info.reason, "elevation", "incomplete route elevation makes the ETA unavailable");
+assert.ok(info.route.terrainMissing[0] > -2.99 && info.route.terrainMissing[0] <= -2.98,
+  "missing terrain identifies the first unavailable route sample");
 assert.match(eta.popupHtml(info), /route elevation data unavailable/);
 const sparseRoute = { ...route, coordinates: [[-3, 50], [-2.99, 50]] };
 window.MaynardEtaTerrain.sample = (lng) => Math.max(0, 80 - Math.abs(lng + 2.995) * 16000);

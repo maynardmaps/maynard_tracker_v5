@@ -25,6 +25,7 @@ html, body {
   height: 100vh;
   width: 100vw;
   overflow: hidden;
+  touch-action: pan-x pan-y;
 }
 
 #map {
@@ -158,17 +159,32 @@ select#route-folder-select {
 .kml-popup-emergency { background: #c62828; color: #fff; font-weight: bold; padding: 0.1rem 0.4rem; margin-top: 0.25rem; border-radius: 3px; display: inline-block; }
 .kml-popup-emergency-clear { background: #e8f5e9; color: #256029; }
 .kml-popup-age { margin-top: 0.1rem; color: var(--muted); }
+.message-popup { width: min(250px, calc(100vw - 64px)); }
+.kml-popup-message { margin-top: 0.3rem; max-height: min(40vh, 18rem); overflow: auto; overflow-wrap: anywhere; white-space: pre-wrap; }
 .kml-popup-details { margin-top: 0.3rem; }
 .kml-popup-details > summary { cursor: pointer; font-weight: 600; list-style: none; }
 .kml-popup-details > summary::-webkit-details-marker { display: none; }
 .kml-popup-details > summary::before { content: "\25B8"; display: inline-block; width: 1em; }
 .kml-popup-details[open] > summary::before { content: "\25BE"; }
 .kml-popup-details[open] { width: min(480px, calc(100vw - 48px)); max-height: min(65vh, 480px); overflow: auto; }
+.message-popup .kml-popup-details[open] { width: 100%; }
 .kml-popup-details[open] > summary { position: sticky; top: 0; z-index: 1; padding: 0.25rem 0; background: #fff; }
 .kml-popup-table { width: 100%; table-layout: fixed; border-collapse: collapse; margin-top: 0.35rem; font-size: 0.9rem; }
 .kml-popup-table th { width: 30%; text-align: left; font-weight: 600; padding: 0.1rem 0.6rem 0.1rem 0; vertical-align: top; white-space: nowrap; }
 .kml-popup-table td { padding: 0.1rem 0; word-break: break-word; }
 .kml-popup-desc { font-size: 0.85rem; margin-top: 0.25rem; color: var(--muted); }
+
+.river-popup { width: min(230px, calc(100vw - 64px)); overflow-wrap: anywhere; }
+.river-popup .kml-popup-table, .message-popup .kml-popup-table { table-layout: auto; }
+.river-popup .kml-popup-table th, .message-popup .kml-popup-table th { width: 1%; }
+@media (max-width: 240px) {
+  .river-popup .kml-popup-table th, .river-popup .kml-popup-table td,
+  .message-popup .kml-popup-table th, .message-popup .kml-popup-table td {
+    display: block;
+    width: auto;
+    white-space: normal;
+  }
+}
 
 .user-location-dot {
   width: 14px;
@@ -363,6 +379,8 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 .diag-ok { color: #2a7a2a; }
 .diag-fail { color: #b00020; font-weight: 600; }
 .map-status { position: fixed; left: 50%; bottom: 1.8rem; transform: translateX(-50%); z-index: 1000; max-width: 90vw; background: rgba(40,40,40,0.9); color: #fff; padding: 0.35rem 0.8rem; border-radius: 4px; font-size: 0.85rem; pointer-events: none; }
+.map-status.message-attention { background: #754000; border: 2px solid #ffc04d; font-weight: 700; }
+.map-status.message-sos { background: #a00000; border-color: #fff; }
 .map-status[hidden] { display: none; }
 .weather-clock { background: rgba(255,255,255,0.9); padding: 0.3rem 0.6rem; border-radius: 4px; box-shadow: 0 1px 4px rgba(0,0,0,0.3); font-size: 0.85rem; font-weight: 600; }
 
@@ -410,7 +428,8 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 
 .team-message span { display: flex; align-items: center; justify-content: center; width: 22px; height: 16px; border: 1.5px solid #222; border-radius: 2px; box-sizing: border-box; color: #000; font: 12px/1 sans-serif; box-shadow: 0 1px 3px rgba(0,0,0,.4); cursor: pointer; }
 .team-message-sos span { width: 34px; height: 20px; background: #e00; color: #fff; border: 2px solid #fff; font: bold 12px/1 sans-serif; animation: sos-pulse 1s infinite alternate; }
-.team-message-urgent span { border-color: #e00; border-width: 2px; font-weight: bold; }
+.team-message-urgent span { border-color: #e00; border-width: 2px; box-shadow: 0 0 0 3px #e00, 0 1px 3px rgba(0,0,0,.4); font-weight: bold; }
+.team-message-attention span { border-color: #bd6d00; border-width: 2px; box-shadow: 0 0 0 3px #ee9b00, 0 1px 3px rgba(0,0,0,.4); }
 .team-diamond, .team-message, .river-arrow { position: absolute; }
 .team-diamond::before, .team-message::before, .river-arrow::before, .position-share-marker::before {
   content: "";

@@ -67,11 +67,18 @@
       onEachFeature(feature, layer) {
         const props = feature.properties || {};
         const coords = feature.geometry && feature.geometry.coordinates;
-        const etaInfo = coords && MaynardEta
-          ? MaynardEta.getInfo(markerKey(feature), coords[1], coords[0],
-            Number(props._simulationTimeMs) || Number(props._positionTimeMs) || kmlTimeMs(props),
-            Number(props["GPS Accuracy"]), Number(props._positionTimeMs) || kmlTimeMs(props))
-          : { status: "disabled" };
+        let etaInfo;
+        try {
+          etaInfo = coords && MaynardEta
+            ? MaynardEta.getInfo(markerKey(feature), coords[1], coords[0],
+              Number(props._simulationTimeMs) || Number(props._positionTimeMs) || kmlTimeMs(props),
+              Number(props["GPS Accuracy"]), Number(props._positionTimeMs) || kmlTimeMs(props))
+            : { status: "disabled" };
+        } catch (error) {
+          if (global.MaynardEtaFailureLog) global.MaynardEtaFailureLog.calculationFailed(markerKey(feature), error);
+          throw error;
+        }
+        if (global.MaynardEtaFailureLog) global.MaynardEtaFailureLog.record(markerKey(feature), etaInfo);
         layer._etaInfo = etaInfo;
         layer._etaTeam = markerKey(feature);
         layer.bindPopup(popupContent(buildPopupHtml(
@@ -96,9 +103,11 @@
       const sos = type === "sos";
       const cancelled = type === "sos-cancelled";
       const urgent = type === "urgent";
+      const attention = type === "assist" || type === "text";
       const [lng, lat] = f.geometry.coordinates;
       const label = sos ? "SOS" : cancelled ? "SOS cancelled" : type === "ok" || type === "assist" || urgent ? "Puck message" : "Text message";
-      const rows = [["Message", p.text || (sos ? "SOS" : "")], ["Type", label], ["Received", p.time], ["Latitude", formatCoordinate(lat)], ["Longitude", formatCoordinate(lng)],
+      const message = p.text || (sos ? "SOS" : "");
+      const rows = [["Type", label], ["Received", p.time], ["Latitude", formatCoordinate(lat)], ["Longitude", formatCoordinate(lng)],
         ["Elevation", p.elevation], ["Speed", p.speed], ["Course", p.course], ["Source", p.source]]
         .filter(([, v]) => v !== "" && v != null);
       const gr = gridRef(lat, lng);
@@ -106,19 +115,20 @@
         `<div class="kml-popup-grid">Location: ${formatCoordinate(lat)}, ${formatCoordinate(lng)}</div>`;
       const messageTime = Number.isFinite(p.timeMs) ? p.timeMs : parseKmlTime(p.time);
       const messageAge = MaynardUtils.timeSince(messageTime);
-      const html = `<div class="kml-popup"><strong>${escapeHtml(name)} - last message</strong>` +
+      const html = `<div class="kml-popup message-popup"><strong>${escapeHtml(name)} - last message</strong>` +
         (messageAge ? `<div class="kml-popup-age">${escapeHtml(messageAge)}</div>` : "") +
         location +
         `<div class="kml-popup-emergency${sos ? "" : " kml-popup-emergency-clear"}">${sos ? "EMERGENCY: SOS" : "No emergency"}</div>` +
+        (message ? `<div class="kml-popup-message" tabindex="0">Message: <strong>${escapeHtml(String(message))}</strong></div>` : "") +
         navigationHtml(lat, lng, name, name + " message") +
         '<details class="kml-popup-details"><summary>More details</summary>' +
-        '<table class="kml-popup-table">' + rows.map(([l, v]) => `<tr><th>${escapeHtml(l)}</th><td>${l === "Message" ? `<strong>${escapeHtml(String(v))}</strong>` : escapeHtml(String(v))}</td></tr>`).join("") + "</table>" +
+        '<table class="kml-popup-table">' + rows.map(([l, v]) => `<tr><th>${escapeHtml(l)}</th><td>${escapeHtml(String(v))}</td></tr>`).join("") + "</table>" +
         "</details></div>";
       const iconSize = sos ? [34, 20] : [22, 16];
       const iconAnchor = sos ? [17, 26] : [11, 22];
       const m = L.marker([lat, lng], {
         icon: L.divIcon({
-          className: "team-message" + (sos ? " team-message-sos" : "") + (urgent ? " team-message-urgent" : ""),
+          className: "team-message" + (sos ? " team-message-sos" : "") + (urgent ? " team-message-urgent" : "") + (attention ? " team-message-attention" : ""),
           html: `<span style="background:${sos ? "#e00" : colours.get(name)}" title="Last message from ${escapeHtml(name)}">${sos ? "SOS" : urgent ? "&#9993;!" : "&#9993;"}</span>`,
           iconSize, iconAnchor, popupAnchor: [0, -iconAnchor[1]]
         }),
@@ -259,9 +269,10 @@
     const names = new Map(devices.map((d) => [d.imei, d.name]));
     const url = relayUrl.replace(/\/$/, "") + "/ipc/locations";
     const raw = await MaynardUtils.fetchText(url, { timeoutMs: 15000, cache: "no-store" });
-    const locs = (JSON.parse(raw).locations || []).filter((l) => l.coordinate && isFinite(l.coordinate.latitude) && isFinite(l.coordinate.longitude));
+    const locs = JSON.parse(raw).locations || [];
     const registered = [], unregistered = [];
     locs.forEach((l) => {
+      if (!l.coordinate || !isFinite(l.coordinate.latitude) || !isFinite(l.coordinate.longitude)) return;
       const imei = String(l.imei);
       const known = names.has(imei);
       const when = l.timestamp ? new Date(l.timestamp.endsWith("Z") || /[+-]\d\d:\d\d$/.test(l.timestamp) ? l.timestamp : l.timestamp + "Z") : null;
@@ -291,7 +302,7 @@
         geometry: { type: "Point", coordinates: [l.coordinate.longitude, l.coordinate.latitude] }
       });
     });
-    return { registered, unregistered };
+    return { registered, unregistered, locations: locs };
   }
 
   // KML time fields look like "10/30/2026 9:57:12 PM" (UTC in "Time UTC").
@@ -369,7 +380,7 @@
             type: "Feature", geometry: { type: "Point", coordinates: coords },
             properties: {
               _isMessage: true, "Map Display Name": key,
-              type: (viaIpc ? mp["Message Type"] : "") || "text",
+              type: globalThis.MaynardMessageTypes.classify(mp["Message Type"], mp.Text),
               text: mp.Text,
               time: viaIpc ? mp["Message Time"] : mp["Message Time"] || mp.Time || "",
               timeMs: viaIpc ? ip._msgTime : (kmlMessageTimeMs(mp) >= 0 ? kmlMessageTimeMs(mp) : kmlTimeMs(mp)),
@@ -388,6 +399,94 @@
   let kmlFeaturesCache = [];
   let kmlErrorCache = null;
   let kmlFetchedAt = 0;
+  const recentMessages = new Map();
+  const emergencyStates = new Map();
+  const messageAlertWindow = 60 * 60 * 1000;
+  let messageAlertTimer = null;
+
+  function observeMessage(name, type, time) {
+    if (!name || !globalThis.MaynardMessageTypes.needsAttention(type) ||
+        !Number.isFinite(time) || time <= 0 || time > Date.now()) return;
+    if (time > (recentMessages.get(name) || 0)) recentMessages.set(name, time);
+  }
+
+  function observeEmergency(name, active, time, priority, changedAt = time) {
+    if (!name) return;
+    const previous = emergencyStates.get(name);
+    if (!Number.isFinite(time) || time <= 0 || time > Date.now()) {
+      if (active && !previous) emergencyStates.set(name, { active, time: 0, priority, changedAt: 0 });
+      return;
+    }
+    if (!previous || time > previous.time || (time === previous.time &&
+        (priority > previous.priority || (priority === previous.priority && changedAt > previous.changedAt)))) {
+      emergencyStates.set(name, { active, time, priority, changedAt });
+    }
+  }
+
+  function updateMessageStatus() {
+    if (messageAlertTimer !== null) clearTimeout(messageAlertTimer);
+    messageAlertTimer = null;
+    const now = Date.now();
+    let nextExpiry = Infinity;
+    const recent = [];
+    recentMessages.forEach((time, name) => {
+      const expiry = time + messageAlertWindow;
+      if (expiry <= now) recentMessages.delete(name);
+      else { recent.push(name); nextExpiry = Math.min(nextExpiry, expiry); }
+    });
+    const sos = [...emergencyStates].filter(([, state]) => state.active).map(([name]) => name);
+    const messages = [];
+    if (sos.length) messages.push("Active SOS: " + sos.join(", "));
+    if (recent.length) messages.push("Recent team message: " + recent.join(", "));
+    MaynardUtils.setStatus("team-messages", messages.join(" \u00b7 "));
+    const status = document.getElementById("map-status");
+    if (status) {
+      status.classList.toggle("message-attention", messages.length > 0);
+      status.classList.toggle("message-sos", sos.length > 0);
+    }
+    if (Number.isFinite(nextExpiry)) messageAlertTimer = setTimeout(updateMessageStatus, nextExpiry - now);
+  }
+
+  function observeAlerts(locations, kmlFeatures, devices) {
+    const names = new Map(devices.map((d) => [String(d.imei), d.name]));
+    const ipcByName = new Map();
+    locations.forEach((location) => {
+      const imei = String(location.imei);
+      const name = names.get(imei) || "Unregistered " + imei;
+      ipcByName.set(name, location);
+      observeMessage(name, "text", Number(location.lastAttentionTime));
+      (location.history || []).forEach((message) => {
+        observeMessage(name, globalThis.MaynardMessageTypes.classify(message.type, message.text), Number(message.time));
+      });
+      if (location.messageType || location.text) {
+        observeMessage(name, globalThis.MaynardMessageTypes.classify(location.messageType, location.text),
+          typeof location.textTime === "number" ? location.textTime : Date.parse(location.textTime || ""));
+      }
+      if (location.emergencyKnown || location.inEmergency === true) {
+        const changedAt = Number(location.emergencyTime) || 0;
+        const observedAt = Math.max(changedAt, Date.parse(location.timestamp || "") || 0);
+        observeEmergency(name, location.inEmergency === true,
+          observedAt, 2, changedAt || observedAt);
+      }
+    });
+    kmlFeatures.forEach((feature) => {
+      const p = feature.properties || {};
+      const name = names.get(String(p.IMEI || p.Id || "").trim()) || markerKey(feature);
+      if (String(p.Text || "").trim()) {
+        const time = kmlMessageTimeMs(p);
+        const location = ipcByName.get(name);
+        const match = location && (location.history || []).find((message) => Math.abs(message.time - time) < 1000);
+        observeMessage(name, globalThis.MaynardMessageTypes.classify(
+          match ? match.type : p["Message Type"], match ? match.text : p.Text), time);
+      }
+      const emergency = String(p["In Emergency"] || "").toLowerCase();
+      if (emergency === "true" || emergency === "false") {
+        observeEmergency(name, emergency === "true", kmlTimeMs(p), 1);
+      }
+    });
+    updateMessageStatus();
+  }
+
   let openKey = null;
   let rebuilding = false;
   function resizePopupOnDetailsToggle(popup) {
@@ -434,7 +533,7 @@
   }
 
   async function refresh(m0, relayUrl, devices, kmlEveryMs) {
-    let ipc = { registered: [], unregistered: [] };
+    let ipc = { registered: [], unregistered: [], locations: [] };
     let ipcError = null;
     const kmlDue = Date.now() - kmlFetchedAt >= (kmlEveryMs || 0) - 500;
     const [ipcRes, kmlRes] = await Promise.allSettled([
@@ -455,6 +554,7 @@
     }
     const kmlError = kmlErrorCache;
     const kmlFeatures = kmlError ? [] : kmlFeaturesCache;
+    observeAlerts(ipc.locations, kmlFeatures, devices || []);
 
     if (ipcError && kmlError) {
       console.warn("Team position refresh failed (will retry)", ipcError, kmlError);
@@ -512,6 +612,7 @@
       } else if (pageVisible && pollingSubscriptionId !== null) {
         // Resume polling when page becomes visible
         MaynardPollingCoordinator.updateInterval(pollingSubscriptionId, fast);
+        updateMessageStatus();
       }
     });
   }

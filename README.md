@@ -6,11 +6,15 @@ Pages with **no backend**. It shows:
 - An interactive Leaflet map (pan/zoom/geolocation/scale bar) with a choice
   of base layers: OpenStreetMap, Esri World Imagery (satellite), and Ordnance
   Survey Leisure (via the OS Maps API), plus the North Moor TT27 map.
+  The map page requests that mobile browsers keep page zoom fixed so pinch
+  gestures zoom the map instead; browsers or accessibility settings may override
+  this. Configuration and test pages retain normal browser zoom.
 - GPX/KML routes, loaded from subfolders under `routes/`, auto-coloured and
   individually toggleable; route-point labels can be toggled per route, and
   route points are not interactive.
 - Live team positions and messages from two sources used together: Garmin IPC Outbound pushes (received by the Worker) and the MapShare KML feed. Position reports are compared by position timestamp; messages by message timestamp (not the timestamp of a later KML position update). Garmin popup headers and tracker information show a rounded relative age, with reports under one minute labeled "less than a minute ago". Position and message are separate markers; a message marker stays where the message was received (envelope, or a red pulsing SOS badge).
-- Garmin position and message popups keep the team name, relative age, location, emergency state, and a clearly labeled “Nav to” link with a navigation-arrow icon visible; a dropdown expands to show the remaining tracker and message details, including coordinates to five decimal places.
+- Preset 3 message markers have a thick red band; preset 2 and free-text messages have an amber band. A bottom-of-map warning identifies teams with a non-"All ok" message in the last hour, or an active SOS. SOS cancellation does not itself start an alert; an earlier SOS still counts for its first hour. An active SOS remains visible until a newer inactive state is received, including during feed failures.
+- Garmin position and message popups keep the team name, relative age, location, emergency state, and a clearly labeled “Nav to” link with a navigation-arrow icon visible. Message popups also show the message text without expanding; a dropdown shows the remaining details, including coordinates to five decimal places.
 - Garmin and river-level map icons older than the configurable 12-hour default are hidden, while configuration-page history remains available. In Test mode, the test tool can temporarily override the age filter to inspect older feed data.
 - Optional tracker ETA is isolated in `js/eta.js`, disabled by default, and configured per tracker (route, direction and fallback speed). It matches positions to route geometry, estimates progress and speed from timestamped fixes, and marks a single invalid fix as low confidence before withholding ETA after repeated unusable matches. Lunch time/duration are configurable; offline local-arrival formatting is currently supported for UK routes.
 - A Met Office precipitation radar/forecast overlay.
@@ -182,7 +186,7 @@ is available).
 
 ## Optional tracker ETA
 
-Tracker ETA is disabled by default and isolated in `js/eta.js`. When enabled, assign a route, direction, and fallback speed to each tracker in **Expedition setup**. Imported route-card speeds appear as route defaults and prefill the fallback-speed field; existing assignments are updated when a card is imported. The **ETA management** section contains the feature toggle, stale-position threshold, and planned lunch time and duration. The compact team-position popup shows the destination-local time of day and time remaining, without a date; expanded details include the full arrival date and time. ETA uses cumulative route distance and time-stamped positions, smoothing the latest three valid speed intervals; a single off-route/ambiguous fix preserves the last estimate with a low-confidence warning, while repeated unusable matches or stale data make ETA unavailable. The test tool offers 10-minute sparse-ping simulation with an accelerated clock, as well as a faster 10-second demonstration. Simulated observation timestamps are separate from current receipt timestamps so test reports remain fresh while ETA speed calculations use the simulated travel interval. Destination-local arrival formatting is available for UK routes; a duration can only be calculated where route terrain data is available.
+Tracker ETA is disabled by default and isolated in `js/eta.js`. When enabled, assign a route, direction, and fallback speed to each tracker in **Expedition setup**. Imported route-card speeds appear as route defaults and prefill the fallback-speed field; existing assignments are updated when a card is imported. The **ETA management** section contains the feature toggle, stale-position threshold, and planned lunch time and duration. The compact team-position popup shows the destination-local time of day and time remaining, without a date; expanded details include the full arrival date and time. ETA uses cumulative route distance and time-stamped positions, averaging valid interval speeds over the latest two hours, weighted by interval duration. The configured fallback speed fills the part of that window without valid intervals, including at the start of the day or after a page reload. Stops count as zero speed, so short breaks have a gradual effect; if the full window shows no movement, ETA is unavailable. A single off-route/ambiguous fix preserves the last estimate with a low-confidence warning, while repeated unusable matches or stale data make ETA unavailable. History is kept in the current page session. The test tool offers 10-minute sparse-ping simulation with an accelerated clock, as well as a faster 10-second demonstration. Simulated observation timestamps are separate from current receipt timestamps so test reports remain fresh while ETA speed calculations use the simulated travel interval. Destination-local arrival formatting is available for UK routes; a duration can only be calculated where route terrain data is available.
 
 ETA samples terrain along the actual route at intervals no greater than 30 m. It subtracts one
 minute per 10 m of ascent from each observed interval before estimating level-ground speed,
@@ -191,6 +195,20 @@ add time. A non-positive or implausible adjusted interval is discarded with a lo
 warning; other usable intervals or the configured fallback speed are used. The expanded popup
 shows remaining ascent. Missing terrain anywhere on the assigned route makes ETA unavailable
 rather than silently omitting the climb allowance.
+
+ETA failures (not successful calculations) are sent to the Worker and retained for 30 days.
+The passphrase-protected **ETA failure log** in configuration shows entries newest first,
+including the team, route and reason when available. For a missing terrain sample it records
+the route sample coordinates, not the tracker position; terrain image loading errors include
+the browser's error message. Repeated identical failures for a team are reported at most once
+per 10 minutes per page, and a new failure after recovery is reported immediately. If upload
+fails, up to 200 pending reports are kept in that browser and retried while the map is open
+and on its next visit. The map shows a warning if the log cannot be uploaded or saved. Pending
+reports cannot be shared until the device reconnects, and may be lost if browser storage is
+cleared; pending reports older than 30 days are discarded. The Worker must be deployed with
+these changes before shared logging is available. The map submits reports without a passphrase,
+so shared entries are untrusted; only viewing the log requires the configuration passphrase.
+The Worker applies a best-effort per-IP submission limit, and KV entries can take time to appear.
 
 The bundled `data/dartmoor-terrain-30m.png` is derived from the [Environment Agency 2022
 LiDAR Composite Digital Terrain Model](https://www.data.gov.uk/dataset/01b3ee39-da3f-47b6-83da-dc98e73a461f/lidar-composite-digital-terrain-model-dtm-1m)
@@ -295,6 +313,12 @@ position, last 3 messages (free text, puck 1-3, SOS, SOS cancel) with their loca
 tracking state per registered IMEI in KV. The map reads `/ipc/locations` every 10 seconds
 (`garminPushPollIntervalMs`) and the MapShare KML every minute (`garminPollIntervalMs`); for each team the newest
 timestamp wins, per position and per message. Full Garmin settings are in the Note in `requirements.txt`.
+The Worker also retains the time of the latest qualifying message independently of the three-message
+history, so subsequent "All ok" messages do not hide the warning. MapShare messages count only when
+they have a message timestamp; a later position time is not treated as the message time. MapShare
+does not always identify the message type: its exact "All ok" text is treated as preset 1, so an
+untyped free-text message with identical text cannot be distinguished. Explicit Garmin push types
+take precedence when available.
 
 **Modes** (config page, "Operating mode"). *Normal*: only authenticated Garmin traffic for registered
 IMEIs is accepted. *Test*: unregistered IMEIs are also accepted, the test tool can inject false data, Inbound

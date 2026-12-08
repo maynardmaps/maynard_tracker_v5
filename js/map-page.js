@@ -18,6 +18,7 @@
   async function main() {
     settings = await MaynardSettings.load();
     MaynardUtils.setDiagnosticsEnabled(settings.diagnosticsEnabled === true);
+    MaynardEtaFailureLog.start();
     manifest = await MaynardUtils.loadRoutesManifest();
 
     map = MaynardMapCore.init(
@@ -47,6 +48,7 @@
       const terrainLoad = MaynardEtaTerrain.load().catch((error) => {
         console.error("ETA terrain data unavailable", error);
         MaynardUtils.diag("ETA terrain", false, error.message);
+        MaynardEtaFailureLog.terrainLoadFailed(error);
       });
       const etaRoutes = await MaynardEta.discoverRoutes(manifest);
       await terrainLoad;

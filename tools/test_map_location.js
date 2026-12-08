@@ -72,7 +72,8 @@ const context = {
   MaynardWeather: { start: noOp },
   MaynardBirdsRivers: { init: async () => {} },
   MaynardRiverLevels: { init: noOp },
-  MaynardEtaTerrain: terrain
+  MaynardEtaTerrain: terrain,
+  MaynardEtaFailureLog: { start: noOp, terrainLoadFailed: noOp }
 };
 vm.runInNewContext(fs.readFileSync("js/map-page.js", "utf8"), context);
 const tick = () => new Promise((resolve) => setImmediate(resolve));

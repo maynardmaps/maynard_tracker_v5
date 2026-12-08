@@ -12,6 +12,7 @@
   let routeFolderDates = {};
   let manualDefaultFolder = "";
   let autoRouteFolder = false;
+  let etaFailureCursor = null;
 
   async function main() {
     settings = await MaynardSettings.load();
@@ -30,6 +31,11 @@
       if (e.key === "Enter") unlock();
     });
     document.getElementById("save-btn").addEventListener("click", onSave);
+    document.getElementById("eta-failures-refresh").addEventListener("click", () => refreshEtaFailures(false));
+    document.getElementById("eta-failures-older").addEventListener("click", () => refreshEtaFailures(true));
+    document.getElementById("eta-failures-section").addEventListener("toggle", (event) => {
+      if (event.currentTarget.open) refreshEtaFailures(false);
+    });
     document.getElementById("location-history-refresh").addEventListener("click", refreshLocationHistory);
     document.getElementById("location-history-section").addEventListener("toggle", (event) => {
       if (event.currentTarget.open) refreshLocationHistory();
@@ -67,6 +73,39 @@
     } catch (e) {
       status.textContent = e.status === 401 ? "Incorrect passphrase." : `Could not verify (${e.message}).`;
       status.className = "status-msg error";
+    }
+  }
+
+  async function refreshEtaFailures(older) {
+    const status = document.getElementById("eta-failures-status");
+    const container = document.getElementById("eta-failures-list");
+    const olderButton = document.getElementById("eta-failures-older");
+    status.textContent = "Loading ETA failures...";
+    status.className = "status-msg";
+    olderButton.disabled = true;
+    try {
+      const data = await MaynardGithubSave.etaFailures(passphrase, older ? etaFailureCursor : null);
+      if (!older) container.replaceChildren();
+      data.entries.forEach((entry) => {
+        const row = document.createElement("p");
+        const location = Number.isFinite(entry.latitude) && Number.isFinite(entry.longitude)
+          ? ` — terrain sample: ${entry.latitude.toFixed(5)}, ${entry.longitude.toFixed(5)}` : "";
+        row.textContent = `${new Date(entry.time).toLocaleString()} — ${entry.reason}` +
+          (entry.team ? ` — ${entry.team}` : "") + (entry.routeId ? ` — ${entry.routeId}` : "") +
+          (entry.detail ? ` — ${entry.detail}` : "") + location;
+        container.appendChild(row);
+      });
+      etaFailureCursor = data.cursor || null;
+      olderButton.hidden = !etaFailureCursor;
+      status.textContent = container.children.length
+        ? `Updated ${new Date().toLocaleTimeString()}.`
+        : "No ETA failures recorded.";
+      status.className = "status-msg ok";
+    } catch (error) {
+      status.textContent = `Could not load ETA failures: ${error.message}`;
+      status.className = "status-msg error";
+    } finally {
+      olderButton.disabled = false;
     }
   }
 

@@ -32,7 +32,7 @@
           <select id="default-route-folder"></select>
         </div>
         <h3>Tracker route assignments</h3>
-        <p class="status-msg">Choose the route and direction for each tracker. The fallback speed is used until enough valid position reports are available to estimate speed.</p>
+        <p class="status-msg">Choose the route and direction for each tracker. The fallback speed fills gaps in the two-hour speed history, including at the start of the day.</p>
         <div id="tracker-route-list"></div>
         <h3>Map start point</h3>
         <p class="section-desc">Set the location of the home icon on the map</p>
@@ -115,6 +115,15 @@
           Test mode (off = normal mode)
         </label>
         <p class="status-msg"><a href="test.html">Open the test tool</a> (also shows the Garmin delivery log).</p>
+      </details>
+
+      <details class="config-section" id="eta-failures-section">
+        <summary>ETA failure log</summary>
+        <p class="status-msg">Shared ETA failures are retained for 30 days. Terrain sample coordinates identify the route location, not the tracker position.</p>
+        <button type="button" class="secondary" id="eta-failures-refresh">Refresh log</button>
+        <button type="button" class="secondary" id="eta-failures-older" hidden>Load older failures</button>
+        <p id="eta-failures-status" class="status-msg" aria-live="polite"></p>
+        <div id="eta-failures-list"></div>
       </details>
 
       <details class="config-section" id="location-history-section">

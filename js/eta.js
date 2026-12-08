@@ -8,6 +8,7 @@
   const MAX_MATCH_DISTANCE_M = 500;
   const MAX_SPEED_KMH = 160;
   const TERRAIN_SAMPLE_M = 30;
+  const SPEED_WINDOW_MS = 2 * 60 * 60 * 1000;
   const routes = new Map();
   const preparedRoutes = new Map();
   const histories = new Map();
@@ -109,7 +110,10 @@
     route.terrainReady = Boolean(terrain && terrain.isReady());
     if (!route.terrainReady) return route;
     const firstHeight = terrain.sample(coordinates[0][0], coordinates[0][1]);
-    if (!Number.isFinite(firstHeight)) return route;
+    if (!Number.isFinite(firstHeight)) {
+      route.terrainMissing = coordinates[0].slice(0, 2);
+      return route;
+    }
     const profile = [{ progress: 0, ascent: 0, descent: 0 }];
     let previousHeight = firstHeight, ascent = 0, descent = 0;
     for (let i = 1; i < coordinates.length; i++) {
@@ -119,9 +123,13 @@
       const steps = Math.ceil(length / TERRAIN_SAMPLE_M);
       for (let step = 1; step <= steps; step++) {
         const fraction = step / steps;
-        const height = terrain.sample(start[0] + (end[0] - start[0]) * fraction,
-          start[1] + (end[1] - start[1]) * fraction);
-        if (!Number.isFinite(height)) return route;
+        const lng = start[0] + (end[0] - start[0]) * fraction;
+        const lat = start[1] + (end[1] - start[1]) * fraction;
+        const height = terrain.sample(lng, lat);
+        if (!Number.isFinite(height)) {
+          route.terrainMissing = [lng, lat];
+          return route;
+        }
         const difference = height - previousHeight;
         ascent += Math.max(0, difference);
         descent += Math.max(0, -difference);
@@ -299,13 +307,13 @@
     const device = (settings.devices || []).find((d) => d.name === team);
     if (!device || !device.etaRouteId) return { status: "unassigned" };
     const definition = routes.get(device.etaRouteId);
-    if (!definition) return { status: "unavailable", reason: "route" };
+    if (!definition) return { status: "unavailable", reason: "route", routeId: device.etaRouteId };
     const time = Number(timestamp);
     const receivedTime = Number(receivedTimestamp);
     const freshnessTime = Number.isFinite(receivedTime) && receivedTime > 0 ? receivedTime : time;
     if (!Number.isFinite(time) || time <= 0 ||
         !Number.isFinite(freshnessTime) || Date.now() - freshnessTime > (etaSettings.staleMinutes || 30) * 60000) {
-      return { status: "unavailable", reason: "stale" };
+      return { status: "unavailable", reason: "stale", routeId: definition.id };
     }
     const direction = device.etaDirection === "reverse" ? "reverse" : "forward";
     const routeKey = `${definition.id}:${direction}`;
@@ -337,7 +345,8 @@
         history.invalidMatches = 0;
         const sample = { time, progress: match.progress, legIndex: match.index, offset: match.offset, speedKmh: match.speedKmh };
         history.samples.push(sample);
-        history.samples = history.samples.filter((entry) => time - entry.time <= 60 * 60 * 1000).slice(-8);
+        const cutoff = time - SPEED_WINDOW_MS;
+        while (history.samples.length > 2 && history.samples[1].time <= cutoff) history.samples.shift();
         history.matchStatus = "matched";
         histories.set(historyKey, history);
       }
@@ -346,7 +355,9 @@
     const ageMinutes = Math.max(0, (Date.now() - freshnessTime) / 60000);
     const remainingM = Math.max(0, route.total - current.progress);
     const remainingAscentM = ascentBetween(route, current.progress, route.total);
-    const intervalSpeeds = [];
+    const cutoff = current.time - SPEED_WINDOW_MS;
+    let weightedSpeed = 0;
+    let observedMs = 0;
     let invalidClimbInterval = false;
     for (let i = 1; i < history.samples.length; i++) {
       const before = history.samples[i - 1], after = history.samples[i];
@@ -357,23 +368,20 @@
         continue;
       }
       const speed = Math.abs(after.progress - before.progress) / 1000 / elapsedHours;
-      if (speed > 0 && speed <= MAX_SPEED_KMH) intervalSpeeds.push(speed);
-      else if (climbM > 0 && speed > MAX_SPEED_KMH) invalidClimbInterval = true;
+      if (speed <= MAX_SPEED_KMH) {
+        const duration = Math.max(0, after.time - Math.max(before.time, cutoff));
+        weightedSpeed += speed * duration;
+        observedMs += duration;
+      } else if (climbM > 0) invalidClimbInterval = true;
     }
-    const recentSpeeds = intervalSpeeds.slice(-3).sort((a, b) => a - b);
-    const middle = Math.floor(recentSpeeds.length / 2);
-    const measuredSpeed = recentSpeeds.length
-      ? recentSpeeds.length % 2
-        ? recentSpeeds[middle]
-        : (recentSpeeds[middle - 1] + recentSpeeds[middle]) / 2
-      : 0;
     const fallbackSpeed = Number(device.etaFallbackSpeedKmh) || DEFAULT_SPEED_KMH;
-    const speedKmh = measuredSpeed > 0 ? measuredSpeed : fallbackSpeed;
-    if (ageMinutes > (etaSettings.staleMinutes || 30) || speedKmh <= 0) {
+    const speedKmh = (weightedSpeed + fallbackSpeed * (SPEED_WINDOW_MS - observedMs)) / SPEED_WINDOW_MS;
+    if (ageMinutes > (etaSettings.staleMinutes || 30)) {
       return { status: "unavailable", reason: "stale", route, direction: device.etaDirection || "forward" };
     }
+    if (speedKmh <= 0 && remainingM > 0) return { status: "unavailable", reason: "stationary", route, direction };
     const now = new Date();
-    const etaMinutes = remainingM / 1000 / speedKmh * 60 + remainingAscentM / 10;
+    const etaMinutes = (remainingM > 0 ? remainingM / 1000 / speedKmh * 60 : 0) + remainingAscentM / 10;
     const timezone = destinationTimeZone(route.coordinates[route.coordinates.length - 1][1], route.coordinates[route.coordinates.length - 1][0]);
     const baseArrival = Date.now() + etaMinutes * 60000;
     const lunchMinutes = lunchAdjustment(now, new Date(baseArrival), timezone, etaSettings);
@@ -382,7 +390,7 @@
     const info = {
       status: "available", route, direction: device.etaDirection || "forward",
       legIndex: current.legIndex, nextWaypointIndex, remainingKm: remainingM / 1000,
-      speedKmh, speedSource: measuredSpeed > 0 ? "measured" : "fallback", remainingAscentM,
+      speedKmh, speedSource: observedMs === 0 ? "fallback" : observedMs < SPEED_WINDOW_MS ? "blended" : "measured", remainingAscentM,
       ageMinutes, lowConfidence: lowConfidence || invalidClimbInterval,
       confidenceReason: [
         lowConfidence ? "Recent position did not match the route" : "",
@@ -409,7 +417,7 @@
   function popupHtml(info) {
     if (!info || info.status === "disabled") return "";
     if (info.status === "unassigned") return '<section class="eta-popup"><strong>ETA</strong><div>No route assigned</div></section>';
-    if (info.status !== "available") return `<section class="eta-popup"><strong>ETA</strong><div>ETA unavailable${info.reason === "elevation" ? ": route elevation data unavailable" : ""}</div></section>`;
+    if (info.status !== "available") return `<section class="eta-popup"><strong>ETA</strong><div>ETA unavailable${info.reason === "elevation" ? ": route elevation data unavailable" : info.reason === "stationary" ? ": no movement in the last two hours" : ""}</div></section>`;
     return `<section class="eta-popup"><strong>ETA</strong>` +
       `<div>${info.duration} · ${info.arrival}</div>` +
       `<div>Route: ${MaynardUtils.escapeHtml(info.route.label)} (${info.direction === "reverse" ? "back to front" : "front to back"})</div>` +
