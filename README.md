@@ -1,7 +1,93 @@
 # Maynard Tracker v5
 
-A lightweight, static, client-only tracker map, designed to run on GitHub
-Pages with **no backend**. It shows:
+A lightweight, static tracker map designed to run on GitHub Pages with a
+Cloudflare Worker for server-side services.
+
+## Handover
+
+### Addresses, hosting and key documents
+
+| Item | Location or responsibility |
+|---|---|
+| Live map | [GitHub Pages map](https://maynardmaps.github.io/maynard_tracker_v5/); [configuration](https://maynardmaps.github.io/maynard_tracker_v5/config.html) and [test tool](https://maynardmaps.github.io/maynard_tracker_v5/test.html). |
+| Website and source | [GitHub repository](https://github.com/maynardmaps/maynard_tracker_v5), published by GitHub Pages from the `main` branch, repository root. |
+| Server-side relay | Cloudflare Workers: `maynard-garmin-relay`, at [the configured Worker URL](https://maynard-garmin-relay.maynardmaps.workers.dev). Its `RATE_LIMIT` KV binding holds application state, including tracker events and ETA failure reports. |
+| Requirements and operation | [Requirements](requirements.txt); [configuration](#configuration-page), [Garmin messaging](#garmin-direct-api-operating-modes-and-messaging), [ETA](#optional-tracker-eta), and [Gmail import](#importing-route-cards-from-gmail) sections below. |
+| Deployment and settings | [Worker deployment](#cloudflare-worker-relay-garmin-feed--met-office-weather), [Worker configuration](worker/wrangler.toml), [Worker code](worker/relay.js), [site relay URL](js/app-config.js), and [shared settings](settings.json). Routes and overlays are in [routes](routes/) and [data](data/). |
+
+### Accounts and credentials
+
+Obtain account access and credential values through the organisation's approved secure
+handover process, not this repository. No passwords, keys or tokens are listed here.
+The map is public; configuration and the test tool require the configuration passphrase.
+The service-account login credentials below are not necessarily the same as the
+API credentials stored in the Worker.
+
+| Account or credential | Purpose and Worker binding |
+|---|---|
+| GitHub account | Access to the repository, GitHub Pages settings and deployments. A fine-grained repository token with **Contents: read and write** is stored as the Worker secret `GITHUB_TOKEN` for settings, route management and Gmail imports. |
+| Cloudflare account | Access to the Worker, its deployments, secrets and KV namespace. Wrangler must be authenticated to this account; the account login itself is not a Worker binding. |
+| Configuration passphrase | Unlocks protected configuration, test and diagnostic operations. Worker secret: `CONFIG_PASSPHRASE`. |
+| Garmin Portal Connect account | Configure the MapShare feed and IPC Outbound delivery. The outbound authorisation token must match Worker secret `IPC_OUTBOUND_TOKEN` in both Normal and Test modes. |
+| Garmin IPC Inbound credentials | Username and password for sending messages and tracking commands: Worker secrets `IPC_INBOUND_USER` and `IPC_INBOUND_PASSWORD`. The sender email is the separate `IPC_SENDER` binding, required for text messages. |
+| OS Data Hub account and Maps API key | OS map tiles; Worker secret `OS_API_KEY`. |
+| Met Office Weather DataHub account and API key | Precipitation overlay; Worker secret `METOFFICE_API_KEY`. The associated non-secret order ID is `MET_ORDER_ID` in `worker/wrangler.toml`. |
+| Google Cloud project and Gmail account | Optional route-card import: Gmail read-only OAuth client ID, client secret and refresh token are Worker secrets `GMAIL_CLIENT_ID`, `GMAIL_CLIENT_SECRET` and `GMAIL_REFRESH_TOKEN`. `GMAIL_ALLOWED_SENDERS` is the separately configured sender allowlist, stored as a Worker secret. |
+
+Environment Agency river levels and the other public map layers do not require a Worker
+API credential. Optional integrations need their credentials only when used.
+
+### Changing credentials or service configuration
+
+1. Sign in to the relevant service and create or update the credential there. Use a
+   private password manager or secure handover channel for the value; never commit it,
+   place it in a command argument, or put it in `wrangler.toml`. Changes to a GitHub
+   or Cloudflare account login do not themselves require changing a Worker secret;
+   replace the corresponding API token separately if it has also changed.
+2. To replace a **Worker secret**, open PowerShell in this repository, sign in to the
+   owning Cloudflare account if necessary, and run the command for the binding being
+   changed. For example, to change the configuration passphrase:
+
+   ```powershell
+   cd worker
+   wrangler.cmd login
+   wrangler.cmd secret put CONFIG_PASSPHRASE
+   ```
+
+   Enter the new value at the interactive prompt. Use the same command with each
+   applicable secret name from the table. `wrangler.cmd secret put` creates and
+   deploys a new Worker version immediately, so coordinate rotations that involve
+   multiple services or secrets. Alternatively, in the Cloudflare dashboard select
+   **Workers & Pages**, the Worker, **Settings**, then **Variables and Secrets**;
+   update the secret and deploy the change. See [Cloudflare's secret instructions](https://developers.cloudflare.com/workers/configuration/secrets/).
+3. If Garmin's outbound token changes, update it in both Portal Connect and
+   `IPC_OUTBOUND_TOKEN` together. If the inbound username or password changes, update
+   the corresponding `IPC_INBOUND_*` secret; update `IPC_SENDER` too if the sender
+   address changes. Check whether `IPC_SENDER` is currently a secret or variable in
+   Cloudflare and update its existing binding type; do not put a private address in
+   the repository. Follow Cloudflare's guidance before changing binding types.
+4. For a replacement GitHub token, grant access to this repository with Contents read
+   and write, then update `GITHUB_TOKEN`. For Gmail OAuth changes, use the
+   [Gmail setup procedure](#importing-route-cards-from-gmail) to obtain the new
+   client credentials or refresh token and update the corresponding Worker secrets.
+   Update `GMAIL_ALLOWED_SENDERS` when authorised senders change.
+5. If the Met Office **order ID** changes, update the non-secret `MET_ORDER_ID` in
+   `worker/wrangler.toml` and run `wrangler.cmd deploy` from `worker`. If the Garmin
+   MapShare feed changes, update `GARMIN_FEED` in `worker/relay.js` and redeploy.
+   If the site or Worker URL changes, review `garminRelayUrl` in `js/app-config.js`,
+   `ALLOWED_ORIGIN` in `worker/relay.js`, and the Garmin outbound URL. Deploy the
+   relevant site and Worker changes.
+6. Verify the affected feature: unlock configuration for a passphrase change, load
+   the map layers for API-key changes, check Garmin delivery/diagnostics for outbound
+   changes, and check Worker logs for Gmail imports. Avoid sending real Garmin messages
+   or tracking commands merely to test without approval. Revoke superseded credentials
+   after the replacement is working.
+
+Pushing the repository updates GitHub Pages but **does not deploy the Worker**.
+See [Worker deployment](#cloudflare-worker-relay-garmin-feed--met-office-weather)
+for the separate deploy command and dependencies.
+
+## Features
 
 - An interactive Leaflet map (pan/zoom/geolocation/scale bar) with a choice
   of base layers: OpenStreetMap, Esri World Imagery (satellite), and Ordnance
@@ -13,7 +99,7 @@ Pages with **no backend**. It shows:
   individually toggleable; route-point labels can be toggled per route, and
   route points are not interactive.
 - Live team positions and messages from two sources used together: Garmin IPC Outbound pushes (received by the Worker) and the MapShare KML feed. Position reports are compared by position timestamp; messages by message timestamp (not the timestamp of a later KML position update). Garmin popup headers and tracker information show a rounded relative age, with reports under one minute labeled "less than a minute ago". Position and message are separate markers; a message marker stays where the message was received (envelope, or a red pulsing SOS badge).
-- Preset 3 message markers have a thick red band; preset 2 and free-text messages have an amber band. A bottom-of-map warning identifies teams with a non-"All ok" message in the last hour, or an active SOS. SOS cancellation does not itself start an alert; an earlier SOS still counts for its first hour. An active SOS remains visible until a newer inactive state is received, including during feed failures.
+- Preset 3 message markers have a thick red band; preset 2 and free-text messages have an amber band. A bottom-of-map warning identifies teams with a preset 2, preset 3, free-text or SOS message in the last hour, or an active SOS. Explicitly typed free text triggers the warning even if it reads "All ok". SOS cancellation does not itself start an alert; an earlier SOS still counts for its first hour. An active SOS remains visible until a newer inactive state is received, including during feed failures.
 - Garmin position and message popups keep the team name, relative age, location, emergency state, and a clearly labeled “Nav to” link with a navigation-arrow icon visible. Message popups also show the message text without expanding; a dropdown shows the remaining details, including coordinates to five decimal places.
 - Garmin and river-level map icons older than the configurable 12-hour default are hidden, while configuration-page history remains available. In Test mode, the test tool can temporarily override the age filter to inspect older feed data.
 - Optional tracker ETA is isolated in `js/eta.js`, disabled by default, and configured per tracker (route, direction and fallback speed). It matches positions to route geometry, estimates progress and speed from timestamped fixes, and marks a single invalid fix as low confidence before withholding ETA after repeated unusable matches. Lunch time/duration are configurable; offline local-arrival formatting is currently supported for UK routes.
@@ -22,6 +108,7 @@ Pages with **no backend**. It shows:
   from every KML file in the version-controlled `data/` folder.
 - Environment Agency river level markers (arrows showing rising, falling or
   steady) for a configurable area of England, with the Dartmoor area as the default.
+  Their popups adapt to narrow mobile screens to keep labels and values legible.
 - A right-click / long-press menu giving the clicked coordinates, an OS grid
   reference (inside Great Britain), terrain elevation where available, and a link
   to open the spot in a maps app. Elevation works independently of ETA.
@@ -65,21 +152,7 @@ Then open `http://localhost:8080/index.html`.
 
 ## Secrets and keys
 
-Nothing sensitive is in this repo:
-
-| Item | Where it lives |
-|---|---|
-| OS Maps key | Worker secret `OS_API_KEY`; tiles are fetched through the Worker (`/os/Leisure_27700/{z}/{x}/{y}.png`), which also rejects other sites by Referer and caches tiles. `cd worker; wrangler.cmd secret put OS_API_KEY`. |
-| Met Office API key | Worker secret `METOFFICE_API_KEY` |
-| Met Office order id | Worker var `MET_ORDER_ID` in `worker/wrangler.toml` |
-| GitHub token (fine-grained PAT, this repo only, Contents: read/write) | Worker secret `GITHUB_TOKEN` |
-| Config page passphrase | Worker secret `CONFIG_PASSPHRASE` |
-| Garmin IPC Outbound token | Worker secret `IPC_OUTBOUND_TOKEN` (required in every mode; must match the Authorization Token set in Garmin Portal Connect, sent in `X-Outbound-Auth-Token`) |
-| Garmin IPC Inbound credentials (V1, HTTP Basic) | Worker secrets `IPC_INBOUND_USER` and `IPC_INBOUND_PASSWORD`; `IPC_SENDER` must be set to the sender's email address |
-| Gmail route-card OAuth | Worker secrets `GMAIL_CLIENT_ID`, `GMAIL_CLIENT_SECRET`, `GMAIL_REFRESH_TOKEN`, and `GMAIL_ALLOWED_SENDERS`; setup below |
-
-Set Worker secrets with `wrangler.cmd secret put <NAME>` and type the value at
-the prompt (never as a command argument).
+See the [handover credential inventory and rotation steps](#accounts-and-credentials).
 
 ## Deploying to GitHub Pages
 
@@ -186,7 +259,7 @@ is available).
 
 ## Optional tracker ETA
 
-Tracker ETA is disabled by default and isolated in `js/eta.js`. When enabled, assign a route, direction, and fallback speed to each tracker in **Expedition setup**. Imported route-card speeds appear as route defaults and prefill the fallback-speed field; existing assignments are updated when a card is imported. The **ETA management** section contains the feature toggle, stale-position threshold, and planned lunch time and duration. The compact team-position popup shows the destination-local time of day and time remaining, without a date; expanded details include the full arrival date and time. ETA uses cumulative route distance and time-stamped positions, averaging valid interval speeds over the latest two hours, weighted by interval duration. The configured fallback speed fills the part of that window without valid intervals, including at the start of the day or after a page reload. Stops count as zero speed, so short breaks have a gradual effect; if the full window shows no movement, ETA is unavailable. A single off-route/ambiguous fix preserves the last estimate with a low-confidence warning, while repeated unusable matches or stale data make ETA unavailable. History is kept in the current page session. The test tool offers 10-minute sparse-ping simulation with an accelerated clock, as well as a faster 10-second demonstration. Simulated observation timestamps are separate from current receipt timestamps so test reports remain fresh while ETA speed calculations use the simulated travel interval. Destination-local arrival formatting is available for UK routes; a duration can only be calculated where route terrain data is available.
+Tracker ETA is disabled by default and isolated in `js/eta.js`. When enabled, assign a route, direction, and fallback speed to each tracker in **Expedition setup**. Imported route-card speeds appear as route defaults and prefill the fallback-speed field; existing assignments are updated when a card is imported. The **ETA management** section contains the feature toggle, stale-position threshold, and planned lunch time and duration. The compact team-position popup shows the destination-local time of day and time remaining, without a date; expanded details include the full arrival date and time. ETA uses cumulative route distance and time-stamped positions, averaging valid interval speeds over the latest two hours, weighted by interval duration. The configured fallback speed fills the part of that window without valid intervals, including at the start of the day or after a page reload. Stops count as zero speed, so short breaks have a gradual effect; if the full window shows no movement, ETA is unavailable unless the destination has been reached. A single off-route/ambiguous fix preserves the last estimate with a low-confidence warning, while repeated unusable matches or stale data make ETA unavailable. History is kept in the current page session. The test tool offers 10-minute sparse-ping simulation with an accelerated clock, as well as a faster 10-second demonstration. Simulated observation timestamps are separate from current receipt timestamps so test reports remain fresh while ETA speed calculations use the simulated travel interval. Destination-local arrival formatting is available for UK routes; a duration can only be calculated where route terrain data is available.
 
 ETA samples terrain along the actual route at intervals no greater than 30 m. It subtracts one
 minute per 10 m of ascent from each observed interval before estimating level-ground speed,
@@ -220,7 +293,7 @@ route sampling and GPS matching are estimates, not a guarantee of actual ascent 
 The source was accessed on 17 November 2026 via its [WCS](https://environment.data.gov.uk/spatialdata/lidar-composite-digital-terrain-model-dtm-1m/wcs?service=WCS&request=GetCapabilities&version=2.0.1);
 the grid was retrieved as 36 adjacent 11.7 km squares at 390 × 390 pixels with linear interpolation.
 
-To remove ETA if it proves unsuitable, remove the `js/eta.js` script includes from `index.html` and `config.html`, remove its map hooks from `js/map-page.js` and `js/kml-markers.js`, remove ETA controls/fields from `config.html` and `js/config-page.js`, and remove the `eta` and per-device ETA fields from `settings.json` and the Worker settings allowlist/validation in `worker/relay.js`. Remove `tools/test_eta.js` and the ETA-specific test controls from `test.html` and `js/test-page.js`. Keep `js/eta-terrain.js`, the terrain image and `tools/test_eta_terrain.js` for dropped-pin elevation. Garmin data ingestion, route rendering and messaging do not depend on the ETA module.
+To remove ETA if it proves unsuitable, remove the `js/eta.js` script includes from `index.html` and `config.html`, remove its map hooks from `js/map-page.js` and `js/kml-markers.js`, remove ETA controls/fields from `config.html` and `js/config-page.js`, and remove the `eta` and per-device ETA fields from `settings.json` and the Worker settings allowlist/validation in `worker/relay.js`. Also remove `js/eta-failure-log.js`, its script include and map hooks, the configuration log viewer and `js/github-save.js` helper, the Worker failure-log endpoints and `worker/eta-failures.test.js`. Remove `tools/test_eta.js` and the ETA-specific test controls from `test.html` and `js/test-page.js`. Keep `js/eta-terrain.js`, the terrain image and `tools/test_eta_terrain.js` for dropped-pin elevation. Garmin data ingestion, route rendering and messaging do not depend on the ETA module.
 
 ## Position Share
 
@@ -275,11 +348,14 @@ The configuration sections are ordered by workflow:
 3. **Map defaults:** available/default base maps, overlay defaults, river-level area, and the map icon age limit. The age limit (1–720 hours, default 12) hides old Garmin and river-level map icons only; older records remain in Location history.
 4. **Map appearance:** generic 8-colour palettes for routes and Garmin markers.
 5. **Diagnostics & test mode:** diagnostics panel toggle and Normal/Test operating mode.
-6. **Location history:** recent position reports and messages, including raw event details; this is retained independently of the map icon age limit.
-7. **Route management:** add, rename, and delete route folders/files, and assign an optional expected date to each folder.
-8. **GitHub integration:** read-only owner, repository, and branch details.
-9. **ETA management:** enable/disable ETA, stale-position threshold, and planned lunch time/duration. Per-tracker route assignments and fallback speeds are in Expedition setup.
-10. **Device management:** add/edit/delete device names and 15-digit inReach IMEIs. These are kept separate from route assignments.
+6. **ETA failure log:** view recent shared ETA failures and load older entries.
+7. **Location history:** recent position reports and messages, including raw event details; this is retained independently of the map icon age limit.
+8. **Route management:** add, rename, and delete route folders/files, and assign an optional expected date to each folder.
+9. **Email route-card import:** enable or disable scheduled Gmail imports.
+10. **Position share:** configure the position sharing limits and update interval.
+11. **GitHub integration:** read-only owner, repository, and branch details.
+12. **ETA management:** enable/disable ETA, stale-position threshold, and planned lunch time/duration. Per-tracker route assignments and fallback speeds are in Expedition setup.
+13. **Device management:** add/edit/delete device names and 15-digit inReach IMEIs. These are kept separate from route assignments.
 
 All sections are collapsible and initially closed. Use **Save settings** for folder dates and all other settings; folder
 and file add/rename/delete operations are committed immediately. A folder's saved date follows a rename and is removed
@@ -318,7 +394,8 @@ history, so subsequent "All ok" messages do not hide the warning. MapShare messa
 they have a message timestamp; a later position time is not treated as the message time. MapShare
 does not always identify the message type: its exact "All ok" text is treated as preset 1, so an
 untyped free-text message with identical text cannot be distinguished. Explicit Garmin push types
-take precedence when available.
+take precedence when available: a push explicitly marked as free text still alerts even when its
+message is exactly "All ok".
 
 **Modes** (config page, "Operating mode"). *Normal*: only authenticated Garmin traffic for registered
 IMEIs is accepted. *Test*: unregistered IMEIs are also accepted, the test tool can inject false data, Inbound
@@ -386,6 +463,13 @@ if scripts are blocked):
 4. Copy the printed `https://maynard-garmin-relay.<you>.workers.dev` URL into
    `garminRelayUrl` in `js/app-config.js` (used for both routes), commit and push.
 
+For an existing deployment, pushing to GitHub updates the static site but does **not** deploy
+the Worker. From the repository root, run `cd worker` then `wrangler.cmd deploy`, logged in to
+the Cloudflare account that owns the Worker. If this checkout lacks the Worker dependencies, run
+`npm ci` in `worker` first. Existing Worker secrets and the relay URL do not need to be recreated
+for an ordinary redeployment. The latest ETA failure logging and message-alert changes require
+both the updated site and Worker.
+
 Also set the Met Office order id in `MET_ORDER_ID` in `worker/wrangler.toml`.
 Weather responses are cached in the Worker for 5 minutes.
 
@@ -426,7 +510,9 @@ js/
   app-config.js          Non-secret config (relay URL, poll intervals, GitHub defaults)
   utils.js               Shared helpers (fetch w/ timeout, colours)
   eta.js                 Optional route matching and tracker ETA calculations
+  eta-failure-log.js     Persistent ETA failure reporting and offline retry
   eta-terrain.js         Dartmoor terrain lookup for ETA and dropped pins
+  message-types.js       Shared Garmin/MapShare message classification
   settings-store.js       Loads/merges/saves settings.json + localStorage override
   github-save.js          Commits settings.json via GitHub Contents API
   map-core.js             Leaflet map lifecycle + CRS switching
@@ -457,11 +543,14 @@ worker/
   wrangler.toml           Worker deploy config
   gmail-route-card.test.js  Route-card parser tests
   gmail-import.test.js      Scheduled Gmail import integration test
+  eta-failures.test.js      ETA failure logging tests
+  message-alerts.test.js    Worker message-alert tests
 tools/
   gmail-oauth-setup.mjs   Local read-only Gmail OAuth setup helper
   test_eta.js             ETA regression tests
   test_eta_terrain.js     Terrain decoding and interpolation tests
   test_map_location.js    Dropped-pin elevation tests
+  test_message_popup.js   Message popup, icon and alert tests
   test_coordinates.js     Coordinate display and precision tests
 settings.json            Committed shared defaults (editable via config.html)
 ```
