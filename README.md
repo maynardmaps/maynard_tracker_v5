@@ -332,6 +332,13 @@ opens the reported location in a maps app, as for Garmin markers.
 - `GET /positions`: Retrieve all active positions from KV.
 
 Positions are stored in the Worker's KV with a TTL matching the persistence timeout, so they automatically expire.
+Successful position snapshots, including empty results, are cached for 90 seconds in the Cloudflare data centre
+handling the request. Viewers there reuse the snapshot instead of each triggering a KV list. Uploads do not
+invalidate it, so changes can take up to 90 seconds longer to appear, plus browser polling and KV propagation
+delays. On a retrieval failure, the Worker returns an error rather than an empty snapshot; the map logs the
+failure and keeps its last displayed markers until a successful refresh. The cache reduces list usage but does
+not guarantee the daily quota: other data centres, concurrent misses, evictions and other KV operations also
+consume it. Cloudflare's free-tier daily limits reset at midnight UTC.
 
 ## Configuration page
 

@@ -42,6 +42,8 @@ let gpsSuccess;
 let gpsFailure;
 let autoStop;
 let lastPost;
+let positionReadFails = false;
+const refreshErrors = [];
 const pickerEntries = [];
 const storage = new Map();
 const context = {
@@ -67,11 +69,12 @@ const context = {
       lastPost = JSON.parse(options.body);
       return { ok: true, json: async () => ({ sessionId: "ours" }) };
     }
+    if (positionReadFails) return { ok: false, status: 500 };
     return { ok: true, json: async () => ({ positions }) };
   },
   setTimeout: (callback) => { autoStop = callback; return 1; },
   clearTimeout() {},
-  console
+  console: { ...console, error: (...args) => refreshErrors.push(args) }
 };
 vm.runInNewContext(fs.readFileSync("js/utils.js", "utf8"), context);
 context.MaynardUtils = context.window.MaynardUtils;
@@ -101,6 +104,13 @@ const settle = () => new Promise((resolve) => setImmediate(resolve));
   assert.equal(gpsRequests, 0, "viewing positions does not start GPS");
   assert.equal(posts, 0, "viewing positions does not send our position");
   assert.equal(subscriptions.size, 1);
+  positionReadFails = true;
+  [...subscriptions.values()][0].callback();
+  await settle();
+  assert.equal(layers.size, 1, "failed refresh keeps the last marker");
+  assert.equal([...layers][0], marker);
+  assert.match(refreshErrors[0][1], /HTTP 500/);
+  positionReadFails = false;
   share.init(map, { positionShare: { persistenceMinutes: 20 } });
   assert.equal(subscriptions.size, 1, "initialization does not duplicate marker polling");
 

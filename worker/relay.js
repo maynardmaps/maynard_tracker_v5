@@ -44,6 +44,8 @@ const MAX_GMAIL_CARDS_PER_POLL = 2;
 
 const POSITION_SHARE_MAX_USERS = 24;
 const POSITION_SHARE_PREFIX = "position-share:";
+const POSITION_SHARE_CACHE_KEY = "https://cache.invalid/positions";
+const POSITION_SHARE_CACHE_SECONDS = 90;
 const POSITION_SHARE_DEFAULT_PERSISTENCE_MINUTES = 20;
 const POSITION_SHARE_DEFAULT_UPDATE_MINUTES = 5;
 const POSITION_SHARE_DEFAULT_AUTO_STOP_HOURS = 8;
@@ -1498,35 +1500,42 @@ async function sharePosition(request, env) {
   }
 }
 
-async function getPositions(env) {
+async function getPositions(env, ctx) {
   if (!env.RATE_LIMIT) {
-    return json({ positions: [] }, 200);
+    console.error("Failed to retrieve positions: KV store not configured");
+    return json({ error: "KV store not configured" }, 500);
   }
 
   try {
-    // List all position keys with prefix
-    const list = await env.RATE_LIMIT.list({ prefix: POSITION_SHARE_PREFIX });
+    const cache = caches.default;
+    const cacheKey = new Request(POSITION_SHARE_CACHE_KEY);
+    const headers = { ...CORS, "Content-Type": "application/json", "Cache-Control": "no-store" };
+    const hit = await cache.match(cacheKey);
+    if (hit) return new Response(hit.body, { status: 200, headers });
 
+    let cursor;
     const positions = [];
-    for (const key of list.keys) {
-      try {
+    do {
+      const options = { prefix: POSITION_SHARE_PREFIX };
+      if (cursor) options.cursor = cursor;
+      const list = await env.RATE_LIMIT.list(options);
+      for (const key of list.keys) {
         const data = await env.RATE_LIMIT.get(key.name, "json");
-        if (data) {
-          positions.push(data);
-        }
-      } catch (e) {
-        // Skip malformed entries
-        console.warn(`Failed to parse position ${key.name}`, e);
+        if (data) positions.push(data);
       }
-    }
+      if (list.list_complete === false && !list.cursor) throw new Error("Missing position list cursor");
+      cursor = list.list_complete === false ? list.cursor : undefined;
+    } while (cursor);
 
-    // Sort by name for consistent ordering
     positions.sort((a, b) => a.name.localeCompare(b.name));
-
-    return json({ positions }, 200);
+    const body = JSON.stringify({ positions });
+    ctx.waitUntil(cache.put(cacheKey, new Response(body, {
+      headers: { "Content-Type": "application/json", "Cache-Control": `public, max-age=${POSITION_SHARE_CACHE_SECONDS}` }
+    })).catch((error) => console.error("Failed to cache positions", error)));
+    return new Response(body, { status: 200, headers });
   } catch (e) {
     console.error("Failed to retrieve positions", e);
-    return json({ positions: [] }, 200);
+    return json({ error: "Failed to retrieve positions" }, 500);
   }
 }
 
@@ -1656,7 +1665,7 @@ export default {
     }
     if (request.method === "GET" && pathname === "/positions") {
       try {
-        return await getPositions(env);
+        return await getPositions(env, ctx);
       } catch (e) {
         return json({ error: "Server error" }, 500);
       }
